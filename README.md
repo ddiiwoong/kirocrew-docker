@@ -362,6 +362,7 @@ Update one service only: `docker compose pull kirocrew && docker compose up -d k
 | node named `kirocrew-1` | a same-named node exists → clean up in the console (section 3) |
 | had to log in again after `down` | you used `down -v`; `-v` wipes volumes (section 5). Use plain `down` |
 | dashboard "session expired" | SSO session fully expired → `./kirocrew.sh login` once (section 5) |
+| chat shows "connection lost" / "session stopped"; log has `sandbox: BLOCKED -- could not retire the staging mount ... errno 1` | the seccomp profile blocked `umount2`, which the inner sandbox uses to clean up its mounts. Use the current `kirocrew-seccomp.json` (allows `mount`, `umount`, `umount2`), then `docker compose up -d --force-recreate kirocrew` (security options apply only at container creation) and `./kirocrew.sh`. Check with `docker compose logs --since 5m kirocrew \| grep -E "sandbox\|BLOCKED"` |
 
 ---
 

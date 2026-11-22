@@ -355,6 +355,7 @@ docker compose images      # 컨테이너별로 실제 이미지/태그 확인
 | 노드 이름이 `kirocrew-1` | 동명 노드 존재 → 콘솔에서 정리 (3절) |
 | `down` 후 다시 로그인해야 했다 | `down -v` 를 쓴 것 — `-v` 는 볼륨을 지운다 (5절). 그냥 `down` 을 쓸 것 |
 | 대시보드 "세션 만료" | SSO 세션 완전 만료 → `./kirocrew.sh login` 1회 (5절) |
+| 채팅에 "연결이 끊어졌습니다" / "세션이 멈췄습니다", 로그에 `sandbox: BLOCKED -- could not retire the staging mount ... errno 1` | seccomp 프로필이 내부 샌드박스의 마운트 정리용 `umount2`를 막은 것. 현재 `kirocrew-seccomp.json`(`mount`, `umount`, `umount2` 허용)을 쓰고 `docker compose up -d --force-recreate kirocrew` 후 `./kirocrew.sh` (보안 옵션은 컨테이너를 만들 때만 적용됨). 확인: `docker compose logs --since 5m kirocrew \| grep -E "sandbox\|BLOCKED"` |
 
 ---
 
