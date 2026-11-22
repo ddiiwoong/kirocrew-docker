@@ -309,7 +309,44 @@ docker compose exec tailscale tailscale funnel --https=443 off
 
 ---
 
-## 9. Troubleshooting
+## 9. Updating
+
+Three images run here: `ghcr.io/kirodotdev/kirocrew:stable`,
+`tailscale/tailscale:stable` and `quay.io/oauth2-proxy/oauth2-proxy:latest`.
+Logins and tailnet identity live in named volumes, so an update keeps them
+(section 5).
+
+```bash
+cd ~/repos/kirocrew-docker
+
+docker compose pull        # fetch newer images (all three, or name one service)
+docker compose up -d       # recreate only the containers whose image changed
+./kirocrew.sh              # re-attach netns + verify (section 4)
+docker compose images      # confirm which image/tag each container runs
+```
+
+Update one service only: `docker compose pull kirocrew && docker compose up -d kirocrew && ./kirocrew.sh`.
+
+- **Always finish with `./kirocrew.sh`.** Recreating `tailscale` gives it a new
+  network namespace, and a `kirocrew` that kept running holds the dead one
+  (section 4). The script detects this and restarts `kirocrew` only.
+- **Never use `down -v`** to "start clean". It deletes the volumes and with them
+  your kiro-cli login and tailnet node (section 5).
+- **Pin versions if you want predictable updates.** `:stable` and `:latest` move.
+  `oauth2-proxy:latest` in particular can change config options between major
+  versions, which shows up as a 502 (`docker compose logs oauth2-proxy`). Replace
+  the tag with a fixed one, for example `oauth2-proxy:v7.x.y`, in
+  `docker-compose.yml`.
+- **Roll back** by setting the previous tag in `docker-compose.yml`, then
+  `docker compose up -d && ./kirocrew.sh`. Volumes stay as they are.
+- **Reclaim disk** after updating: `docker image prune` (removes dangling images only).
+- **Updating this repo** (compose, script, docs) on another machine:
+  `git pull && docker compose up -d && ./kirocrew.sh`. Your `.env` and
+  `authenticated_emails.txt` are git-ignored and are not overwritten.
+
+---
+
+## 10. Troubleshooting
 
 | Symptom | Cause / fix |
 | --- | --- |

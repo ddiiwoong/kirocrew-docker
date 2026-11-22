@@ -304,7 +304,42 @@ docker compose exec tailscale tailscale funnel --https=443 off
 
 ---
 
-## 9. 트러블슈팅
+## 9. 업데이트
+
+이 구성에는 이미지 세 개가 돈다: `ghcr.io/kirodotdev/kirocrew:stable`,
+`tailscale/tailscale:stable`, `quay.io/oauth2-proxy/oauth2-proxy:latest`.
+로그인과 tailnet 신원은 named 볼륨에 있어서 업데이트해도 유지된다 (5절).
+
+```bash
+cd ~/repos/kirocrew-docker
+
+docker compose pull        # 새 이미지 받기 (셋 모두, 또는 서비스 이름 지정)
+docker compose up -d       # 이미지가 바뀐 컨테이너만 재생성
+./kirocrew.sh              # netns 재부착 + 검증 (4절)
+docker compose images      # 컨테이너별로 실제 이미지/태그 확인
+```
+
+한 서비스만 올리려면: `docker compose pull kirocrew && docker compose up -d kirocrew && ./kirocrew.sh`.
+
+- **마지막에 항상 `./kirocrew.sh`를 돌린다.** `tailscale`이 재생성되면 새 네트워크
+  네임스페이스가 생기고, 계속 떠 있던 `kirocrew`는 죽은 netns를 붙든다 (4절).
+  스크립트가 이를 감지해 `kirocrew`만 재시작한다.
+- **"깨끗하게 다시"라며 `down -v`를 쓰지 않는다.** 볼륨이 지워져 kiro-cli 로그인과
+  tailnet 노드가 함께 사라진다 (5절).
+- **업데이트를 예측 가능하게 하려면 버전을 고정한다.** `:stable`, `:latest`는
+  움직이는 태그다. 특히 `oauth2-proxy:latest`는 메이저 버전 사이에 설정 옵션이 바뀔
+  수 있고, 그러면 502로 나타난다(`docker compose logs oauth2-proxy`).
+  `docker-compose.yml`에서 `oauth2-proxy:v7.x.y`처럼 고정 태그로 바꾼다.
+- **롤백**은 `docker-compose.yml`에 이전 태그를 적고
+  `docker compose up -d && ./kirocrew.sh`. 볼륨은 그대로다.
+- **디스크 정리**: 업데이트 후 `docker image prune` (사용하지 않는 dangling 이미지만 삭제).
+- **이 저장소(compose, 스크립트, 문서)를 다른 머신에서 갱신**하려면
+  `git pull && docker compose up -d && ./kirocrew.sh`. `.env`와
+  `authenticated_emails.txt`는 git-ignore 대상이라 덮어쓰이지 않는다.
+
+---
+
+## 10. 트러블슈팅
 
 | 증상 | 원인 / 조치 |
 | --- | --- |
