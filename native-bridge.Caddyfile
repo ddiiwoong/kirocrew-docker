@@ -1,0 +1,37 @@
+# Bridge the public Funnel origin to the native macOS KiroCrew gateway.
+#
+# KiroCrew deliberately accepts only loopback Host/Origin values unless its
+# dashboard.url is changed and the gateway is restarted. This bridge lets the
+# current desktop gateway keep running untouched while still enforcing the
+# same browser-facing boundary:
+#   * Host must be the public Funnel FQDN.
+#   * Origin must be empty (non-browser/local request) or that exact HTTPS
+#     origin. Anything else is rejected before it reaches KiroCrew.
+# It then presents loopback Host/Origin to the native gateway. OAuth2 Proxy
+# remains the outer authentication wall, and KiroCrew still requires its own
+# dashboard token.
+{
+	auto_https off
+	admin off
+}
+
+http://:{$BRIDGE_PORT:4181} {
+	bind 127.0.0.1
+
+	@wrong_host not host {$OAUTH2_PUBLIC_FQDN:kirocrew.invalid}
+	respond @wrong_host 421
+
+	@bad_origin expression `{http.request.header.Origin} != "" && {http.request.header.Origin} != "https://{$OAUTH2_PUBLIC_FQDN:kirocrew.invalid}"`
+	respond @bad_origin 403
+
+	reverse_proxy http://host.docker.internal:5476 {
+		header_up Host localhost:5476
+		header_up Origin http://localhost:5476
+		header_up X-Forwarded-Proto https
+
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}

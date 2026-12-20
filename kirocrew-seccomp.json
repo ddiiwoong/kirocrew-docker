@@ -840,9 +840,11 @@
       "action": "SCMP_ACT_ALLOW"
     },
     {
-      "_comment": "Allow mount inside an already-established user+mount namespace. Needed by the inner sandbox's bind-mount step after unshare(CLONE_NEWNS).",
+      "_comment": "Allow mount/umount inside an already-established user+mount namespace. mount: the inner sandbox's bind-mount step after unshare(CLONE_NEWNS). umount/umount2: the sandbox retires its staging mounts with umount2(MNT_DETACH); without them it fails with 'could not retire the staging mount ... errno 1'.",
       "names": [
-        "mount"
+        "mount",
+        "umount",
+        "umount2"
       ],
       "action": "SCMP_ACT_ALLOW"
     }

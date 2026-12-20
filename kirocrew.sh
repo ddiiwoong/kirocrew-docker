@@ -70,16 +70,29 @@ preflight() {
 }
 
 repair_netns() {
-    is_running "$TS" && is_running "$KC" || return 0
-    local ts kc; ts="$(started_epoch "$TS")" || return 0; kc="$(started_epoch "$KC")" || return 0
-    [ -n "$ts" ] && [ -n "$kc" ] || return 0
-    if [ "$ts" -gt "$kc" ]; then
-        note "tailscale 이 kirocrew 보다 나중에 시작됨 -- netns 재부착"
-        dc restart "$KC" >/dev/null
+    is_running "$TS" || return 0
+    local ts; ts="$(started_epoch "$TS")" || return 0
+    [ -n "$ts" ] || return 0
+
+    local svc container started restart_list=""
+    for svc in kirocrew native-bridge oauth2-proxy native-bridge-custom oauth2-proxy-custom cloudflared; do
+        if [ "$svc" = "kirocrew" ]; then container="$KC"; else container="kirocrew-$svc"; fi
+        is_running "$container" || continue
+        started="$(started_epoch "$container")" || continue
+        [ -n "$started" ] || continue
+        if [ "$ts" -gt "$started" ]; then
+            restart_list="${restart_list:+$restart_list }$svc"
+        fi
+    done
+
+    if [ -n "$restart_list" ]; then
+        note "tailscale 이 더 나중에 시작됨 -- netns 재부착: $restart_list"
+        # shellcheck disable=SC2086 -- 서비스 이름에는 공백이 없다.
+        dc restart $restart_list >/dev/null
         sleep 3
-        ok 'kirocrew 재시작 완료'
+        ok "netns 재부착 완료: $restart_list"
     else
-        ok 'netns 정상 (kirocrew 가 tailscale 이후에 시작됨)'
+        ok 'netns 정상 (모든 서비스가 tailscale 이후에 시작됨)'
     fi
 }
 
