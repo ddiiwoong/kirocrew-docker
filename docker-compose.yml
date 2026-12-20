@@ -58,11 +58,34 @@ services:
       - "127.0.0.1:${HOST_PORT:-5476}:${KIROCREW_PORT:-5476}"
 
   # ---------------------------------------------------------------------------
+  # Native KiroCrew bridge -- 공개 Funnel origin 을 현재 Mac 의 게이트웨이로 잇는다.
+  #
+  # KiroCrew 는 기본적으로 loopback Host/Origin 만 받는다. 이 브리지는 공개
+  # FQDN 의 Host 와 정확한 HTTPS Origin 만 통과시킨 뒤, 호스트의
+  # 127.0.0.1:5476 으로 loopback 요청을 보낸다. 게이트웨이 재시작이나
+  # dashboard.url 변경 없이 데스크톱 앱의 현재 세션을 그대로 쓴다.
+  # ---------------------------------------------------------------------------
+  native-bridge:
+    image: caddy:2-alpine
+    container_name: kirocrew-native-bridge
+    restart: unless-stopped
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale:
+        condition: service_started
+    environment:
+      OAUTH2_PUBLIC_FQDN: "${OAUTH2_PUBLIC_FQDN:-}"
+    volumes:
+      - ./native-bridge.Caddyfile:/etc/caddy/Caddyfile:ro
+
+  # ---------------------------------------------------------------------------
   # OAuth2 Proxy -- Google(Gmail) 로그인 벽.
   #
-  # 외부 사용자 → Funnel(443) → 이 proxy(:4180) → [Google 로그인] → kirocrew(:PORT)
-  # tailscale 의 netns 를 공유하므로 세 컨테이너가 같은 127.0.0.1 을 쓴다.
-  # proxy 는 upstream 으로 http://127.0.0.1:${KIROCREW_PORT} 를 바라본다.
+  # 외부 사용자 → Funnel(443) → 이 proxy(:4180) → [Google 로그인]
+  #   → native-bridge(:4181) → macOS 호스트의 현재 KiroCrew(127.0.0.1:5476)
+  #   → 또는 Docker kirocrew(:PORT)
+  # tailscale 의 netns 를 공유하므로 proxy 는 같은 netns 의 127.0.0.1:4180 에서
+  # 듣는다. 보호 대상은 KIROCREW_UPSTREAM_URL 로 고른다.
   #
   # tailscale-serve.json 이 Funnel 을 4180 으로 자동 연결하므로, 이 서비스는
   # 기본 `up` 에서 항상 함께 뜬다(재부팅·재배포에도 자동). 공개가 필요 없으면
@@ -76,12 +99,19 @@ services:
     depends_on:
       tailscale:
         condition: service_started
+      native-bridge:
+        condition: service_started
     environment:
       # --- 리스닝 (netns 공유라 127.0.0.1 로만, funnel 이 이 포트를 노출) ---
       OAUTH2_PROXY_HTTP_ADDRESS: "127.0.0.1:4180"
 
-      # --- 보호 대상 (같은 netns 의 kirocrew) ---
-      OAUTH2_PROXY_UPSTREAMS: "http://127.0.0.1:${KIROCREW_PORT:-5476}"
+      # --- 보호 대상 -----------------------------------------------------------
+      # 기본값은 macOS 호스트에서 실행 중인 현재 KiroCrew 세션이다.
+      # native-bridge 가 공개 Host/Origin 을 검사한 뒤 loopback 으로 넘긴다.
+      #
+      # Docker 컨테이너의 KiroCrew 를 공개하려면 .env 에 다음을 넣는다:
+      #   KIROCREW_UPSTREAM_URL=http://127.0.0.1:${KIROCREW_PORT:-5476}
+      OAUTH2_PROXY_UPSTREAMS: "${KIROCREW_UPSTREAM_URL:-http://127.0.0.1:4181}"
 
       # --- Google 공급자 ---
       OAUTH2_PROXY_PROVIDER: "google"
@@ -112,6 +142,80 @@ services:
     volumes:
       # 허용 이메일 목록 (한 줄에 하나). 이 파일을 만들어 둘 것 (가이드 참조).
       - ./authenticated_emails.txt:/etc/oauth2-proxy/authenticated_emails.txt:ro
+
+  # ---------------------------------------------------------------------------
+  # 대체 도메인 (선택) -- Cloudflare Tunnel.
+  #
+  # *.ts.net 이 네트워크에서 막힐 때, Cloudflare 가 관리하는 사용자 도메인으로
+  # 같은 KiroCrew 세션에 접속한다. Funnel 경로와 완전히 독립된 OAuth2 Proxy /
+  # native-bridge 를 쓰므로 한쪽 로그인이 다른 쪽에 영향을 주지 않는다.
+  #
+  #   외부 사용자 → Cloudflare(사용자 도메인) → cloudflared
+  #     → oauth2-proxy-custom(:4183) → native-bridge-custom(:4182)
+  #     → macOS 호스트 KiroCrew(127.0.0.1:5476)
+  #
+  # 사용하려면 .env 에 CUSTOM_DOMAIN_FQDN, CLOUDFLARE_TUNNEL_TOKEN 을 넣고
+  # COMPOSE_PROFILES=custom-domain 을 설정한다(또는 --profile custom-domain).
+  # Cloudflare Tunnel 의 Public Hostname 서비스 주소는 같은 netns 안의
+  # http://127.0.0.1:4183 으로 지정한다.
+  # ---------------------------------------------------------------------------
+  native-bridge-custom:
+    profiles: ["custom-domain"]
+    image: caddy:2-alpine
+    container_name: kirocrew-native-bridge-custom
+    restart: unless-stopped
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale:
+        condition: service_started
+    environment:
+      BRIDGE_PORT: "4182"
+      OAUTH2_PUBLIC_FQDN: "${CUSTOM_DOMAIN_FQDN:-custom.invalid}"
+    volumes:
+      - ./native-bridge.Caddyfile:/etc/caddy/Caddyfile:ro
+
+  oauth2-proxy-custom:
+    profiles: ["custom-domain"]
+    image: quay.io/oauth2-proxy/oauth2-proxy:latest
+    container_name: kirocrew-oauth2-proxy-custom
+    restart: unless-stopped
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale:
+        condition: service_started
+      native-bridge-custom:
+        condition: service_started
+    environment:
+      OAUTH2_PROXY_HTTP_ADDRESS: "127.0.0.1:4183"
+      OAUTH2_PROXY_UPSTREAMS: "http://127.0.0.1:4182"
+      OAUTH2_PROXY_PROVIDER: "google"
+      OAUTH2_PROXY_CLIENT_ID: "${OAUTH2_GOOGLE_CLIENT_ID:-}"
+      OAUTH2_PROXY_CLIENT_SECRET: "${OAUTH2_GOOGLE_CLIENT_SECRET:-}"
+      OAUTH2_PROXY_REDIRECT_URL: "https://${CUSTOM_DOMAIN_FQDN:-custom.invalid}/oauth2/callback"
+      OAUTH2_PROXY_AUTHENTICATED_EMAILS_FILE: "/etc/oauth2-proxy/authenticated_emails.txt"
+      OAUTH2_PROXY_COOKIE_SECRET: "${OAUTH2_COOKIE_SECRET:-}"
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_PASS_HOST_HEADER: "true"
+    volumes:
+      - ./authenticated_emails.txt:/etc/oauth2-proxy/authenticated_emails.txt:ro
+
+  cloudflared:
+    profiles: ["custom-domain"]
+    image: cloudflare/cloudflared:latest
+    container_name: kirocrew-cloudflared
+    restart: unless-stopped
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale:
+        condition: service_started
+      oauth2-proxy-custom:
+        condition: service_started
+    environment:
+      # Cloudflare Zero Trust > Networks > Tunnels 에서 발급한 토큰. 비밀정보다.
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+    command: tunnel --no-autoupdate run
 
   # ---------------------------------------------------------------------------
   # KiroCrew 게이트웨이. tailscale 컨테이너의 네트워크를 그대로 공유한다.

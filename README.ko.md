@@ -30,7 +30,9 @@ Rancher 백엔드 확인: **Preferences → Container Engine → dockerd(moby)**
 
 | 파일 | 역할 |
 | --- | --- |
-| `docker-compose.yml` | 두 컨테이너: `tailscale`(netns 소유자, 포트 발행) + `kirocrew`(게이트웨이, netns 공유) |
+| `docker-compose.yml` | Tailscale 사이드카 + OAuth2 Proxy + native bridge + 선택적 Docker KiroCrew 게이트웨이 + 선택적 Cloudflare Tunnel |
+| `native-bridge.Caddyfile` | 공개 Host/Origin 검사와 macOS 호스트의 현재 KiroCrew 세션으로 잇는 루프백 브리지 |
+| `docs/remote-access.ko.md` | 단계별 가이드: Mac 의 현재 KiroCrew 세션을 다른 기기에서 이어 쓰기 (Funnel 또는 Cloudflare Tunnel) |
 | `kirocrew.sh` | 헬퍼: preflight → up → **netns 자동 보정** → 검증. 서브커맨드 `tsauth` / `login` / `check` / `down` |
 | `.env.example` | 설정 템플릿 — `.env` 로 복사해 채운다 |
 | `kirocrew-seccomp.json` | seccomp 프로필(arm64 포함). kirocrew 컨테이너 내부 샌드박스용 |
@@ -125,8 +127,9 @@ done
 - `kiro-cli login` 의 `dispatch failure` 는 CA 문제처럼 보이지만 **대개 이것**이다.
 
 **해결:** `./kirocrew.sh` (인자 없이) 를 돌린다. 두 컨테이너의 `started_epoch` 를
-비교해 "tailscale 이 kirocrew 보다 최신"을 감지하면 **kirocrew 만 재시작**해 netns 를
-다시 붙인다. `./kirocrew.sh check` 가 라우팅 항목 수를 보여준다.
+비교해 "tailscale 이 kirocrew 보다 최신"을 감지하면 **kirocrew 와 native-bridge,
+oauth2-proxy 를 함께 재시작**해 netns 를 공유하는 컨테이너가 모두 다시 붙게 한다.
+`./kirocrew.sh check` 가 라우팅 항목 수를 보여준다.
 
 > 순서 팁: tailscale 을 **먼저 인증**(`tsauth`)해 재시작 루프를 멈춘 뒤 netns 보정
 > (`./kirocrew.sh`)을 하면 두 번 보정하지 않아도 된다.
@@ -221,20 +224,34 @@ docker compose restart kirocrew && ./kirocrew.sh check
 
 ## 8. 외부 공개 + Google(Gmail) 로그인 — Funnel + OAuth2 Proxy
 
+> **전체 절차:** [docs/remote-access.ko.md](docs/remote-access.ko.md) 에 처음부터 끝까지
+> 정리했다. Cloudflare Tunnel 경로, 다른 노트북에서 로그인하는 법, 자주 막히는 곳(DNS
+> 전파 지연, Tunnel ID 와 토큰 혼동)까지 포함한다.
+
 tailnet FQDN(3절)은 **이미 tailnet에 있는 사람**만 닿는다. tailnet **밖**의 사람을
 공개 인터넷으로 들이려면 — 포트포워딩·공인IP 없이 — **Tailscale Funnel** 앞에
 **OAuth2 Proxy**를 세워 허용한 Gmail 계정만 통과시킨다.
 
 ```
-외부 사용자 → Funnel(443) → oauth2-proxy(:4180) → [Google 로그인 + 이메일 화이트리스트] → kirocrew(:PORT)
-                            (세 컨테이너가 tailscale netns 공유, 같은 127.0.0.1)
+외부 사용자 → Funnel(443) → oauth2-proxy(:4180) → [Google 로그인 + 이메일 화이트리스트]
+                           → native-bridge(:4181) → macOS KiroCrew(127.0.0.1:5476)
+                           또는 → Docker kirocrew(:PORT)
 ```
 
-세 가지가 이미 `docker-compose.yml`에 배선돼 있다:
-- `oauth2-proxy` 서비스 (`127.0.0.1:4180` 리스닝, upstream = kirocrew)
+다른 랩탑에는 Tailscale 을 설치하지 않아도 된다. 브라우저와 허용된 Google 계정만
+있으면 된다. Tailscale 은 이 Mac 의 Docker 사이드카가 담당한다.
+
+네 가지가 이미 `docker-compose.yml`에 배선돼 있다:
+- `oauth2-proxy` 서비스 (`127.0.0.1:4180` 리스닝)
+- `native-bridge` 서비스 (`127.0.0.1:4181`) — 공개 Host/Origin 을 검사한 뒤
+  게이트웨이를 재시작하지 않고 macOS 호스트 게이트웨이로 전달
 - `tailscale-serve.json` — Funnel 443 → 4180 선언, 부팅마다 자동 적용
   (재부팅·재배포에도 수동 `tailscale funnel` 명령 없이 공개 유지)
 - `.env`의 Google 클라이언트 + 쿠키 시크릿 + 공개 FQDN 키
+
+기본 보호 대상은 **native-bridge** 이며, 이 브리지가 데스크톱 앱의 현재 세션을
+가진 macOS KiroCrew 게이트웨이로 연결한다. Docker 게이트웨이를 공개하려면
+`.env` 에 `KIROCREW_UPSTREAM_URL=http://127.0.0.1:${KIROCREW_PORT}` 를 넣는다.
 
 ### 셋업 (한 번만)
 
@@ -257,7 +274,16 @@ OAUTH2_GOOGLE_CLIENT_SECRET=...               # .env 에
 echo "OAUTH2_COOKIE_SECRET=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)" >> .env
 ```
 
-**3) CORS 를 공개 HTTPS origin 으로** (Funnel 은 443, 포트 없음):
+**3) 게이트웨이에 공개 Origin 을 알려 주기** (Funnel 은 443, 포트 없음):
+
+기본 보호 대상인 **macOS 호스트 KiroCrew** 는 KiroCrew 설정 변경이나 재시작이
+필요 없다. `native-bridge` 가 공개 Host 와 정확한 HTTPS Origin 만 통과시킨 뒤
+게이트웨이에는 loopback 값을 제시하므로, 게이트웨이의 Host/Origin 검사는 그대로
+동작한다.
+
+**Docker kirocrew** 를 보호 대상으로 고른 경우에는 `.env` 의 허용 목록을
+바꾼다:
+
 ```bash
 sed -i.bak 's|^KIROCREW_CORS_ORIGINS=.*|KIROCREW_CORS_ORIGINS=https://kirocrew.tailXXXX.ts.net|' .env && rm -f .env.bak
 ```
@@ -278,8 +304,33 @@ docker compose exec tailscale tailscale funnel status   # 443 → 127.0.0.1:4180
 ### 접속
 
 외부 사용자가 **`https://<내-FQDN>`** (포트 없음, https) 접속 → oauth2-proxy
-Sign-In → "Sign in with Google" → 허용 Gmail → KiroCrew 대시보드
-(그다음 대시보드 토큰: `docker compose exec kirocrew kirocrew token`).
+Sign-In → "Sign in with Google" → 허용 Gmail → KiroCrew 대시보드 순서로 들어간다.
+그다음 게이트웨이 자체 대시보드 토큰이 필요하다.
+
+기본 보호 대상인 **macOS 호스트 게이트웨이** 는 이 Mac 에서 다음을 실행한다:
+
+```bash
+kirocrew token
+```
+
+**Docker 게이트웨이** 를 쓰는 경우에는 다음을 실행한다:
+
+```bash
+docker compose exec kirocrew kirocrew token
+```
+
+다른 랩탑에서는 같은 토큰으로 공개 주소를 연다:
+
+```
+https://<내-FQDN>/?token=<출력된 링크의 token 값>
+```
+
+출력된 `http://127.0.0.1:5476/?token=...` 링크를 다른 랩탑에서 그대로 열면
+그 랩탑 자신을 가리키므로 열리지 않는다. `token=` 값만 복사해 위 공개 주소에
+붙인다.
+
+세션 목록은 `KIROCREW_UPSTREAM_URL` 이 가리키는 게이트웨이의 것이므로,
+기본값(macOS 호스트)을 쓰면 데스크톱 앱에서 보던 세션이 그대로 나온다.
 
 > `curl https://<FQDN>/` 가 본문 `<title>Sign In</title>` 과 함께 **403** 을 내는 건
 > **정상**이다 — 쿠키 없는 요청에 대한 proxy 의 로그인 페이지. 브라우저는 실제
@@ -299,21 +350,90 @@ docker compose exec tailscale tailscale funnel --https=443 off
 # oauth2-proxy 서비스를 멈춘다.
 ```
 
+Funnel 을 꺼도 선택 구성인 Cloudflare Tunnel 경로는 남는다. 공개 접속을 모두
+막으려면 위 **대체 도메인** 절의 세 서비스도 함께 멈춘다.
+
 > tailnet ACL 에서 Funnel 허용(`nodeAttrs` → `funnel`)과 HTTPS 인증서 켜짐(보통 기본)이
 > 전제. `tailscale funnel status` 가 `No serve config` 면 아직 광고 전일 뿐 에러 아님.
+
+### 대체 도메인 — Cloudflare Tunnel
+
+특정 네트워크가 `*.ts.net` 을 막으면, Cloudflare 가 관리하는 도메인으로 같은
+KiroCrew 세션에 접속한다. Funnel 과 독립된 두 번째 경로이므로, 기존 Funnel 은
+그대로 둬도 된다.
+
+```
+외부 사용자 → Cloudflare(사용자 도메인) → cloudflared
+            → oauth2-proxy-custom(:4183) → native-bridge-custom(:4182)
+            → macOS 호스트 KiroCrew (같은 현재 세션)
+```
+
+전제: DNS 를 Cloudflare 가 관리하는 도메인, Cloudflare Zero Trust 계정, 위에서
+만든 Google OAuth 클라이언트.
+
+**1) Cloudflared 터널 만들기** — **Zero Trust → Networks → Tunnels** 에서
+터널을 만들고 토큰을 복사한다. Public Hostname 을 다음으로 추가한다:
+
+| 항목 | 값 |
+| --- | --- |
+| Public hostname | `kirocrew.example.com` (사용자의 `CUSTOM_DOMAIN_FQDN`) |
+| Service type | `HTTP` |
+| URL | `127.0.0.1:4183` |
+
+`cloudflared` 는 Tailscale 컨테이너의 netns 를 공유하므로 `127.0.0.1` 이 맞다.
+
+**2) `.env` 에 추가:**
+
+```bash
+CUSTOM_DOMAIN_FQDN=kirocrew.example.com
+CLOUDFLARE_TUNNEL_TOKEN=...        # 비밀정보, 커밋 금지
+COMPOSE_PROFILES=custom-domain
+```
+
+**3) Google OAuth 클라이언트의 Authorized redirect URI 에 추가**
+(기존 `ts.net` 콜백은 남겨 둔다):
+
+```
+https://kirocrew.example.com/oauth2/callback
+```
+
+**4) 대체 경로 기동:**
+
+```bash
+docker compose --profile custom-domain up -d
+# 또는 .env 에 COMPOSE_PROFILES=custom-domain 을 넣은 뒤:
+./kirocrew.sh
+```
+
+이제 어느 네트워크에서든 `https://kirocrew.example.com` 으로 접속한다. Google
+로그인은 같은 허용 목록을 쓴다. 그다음 8절과 같은 방식으로 게이트웨이 토큰을
+넣는다:
+
+```
+https://kirocrew.example.com/?token=<kirocrew token 출력의 token 값>
+```
+
+대체 경로에는 별도 OAuth2 Proxy 가 있어 쿠키와 리다이렉트 URL 이 Funnel 로그인에
+영향을 주지 않는다. 대체 경로만 끄려면:
+
+```bash
+docker compose --profile custom-domain stop cloudflared oauth2-proxy-custom native-bridge-custom
+```
 
 ---
 
 ## 9. 업데이트
 
-이 구성에는 이미지 세 개가 돈다: `ghcr.io/kirodotdev/kirocrew:stable`,
-`tailscale/tailscale:stable`, `quay.io/oauth2-proxy/oauth2-proxy:latest`.
+이 구성에는 기본 이미지 네 개가 돈다: `ghcr.io/kirodotdev/kirocrew:stable`,
+`tailscale/tailscale:stable`, `quay.io/oauth2-proxy/oauth2-proxy:latest`,
+`caddy:2-alpine`(native-bridge). 대체 도메인(Cloudflare Tunnel)을 켜면
+`cloudflare/cloudflared:latest` 가 추가된다.
 로그인과 tailnet 신원은 named 볼륨에 있어서 업데이트해도 유지된다 (5절).
 
 ```bash
 cd ~/repos/kirocrew-docker
 
-docker compose pull        # 새 이미지 받기 (셋 모두, 또는 서비스 이름 지정)
+docker compose pull        # 새 이미지 받기 (전체, 또는 서비스 이름 지정)
 docker compose up -d       # 이미지가 바뀐 컨테이너만 재생성
 ./kirocrew.sh              # netns 재부착 + 검증 (4절)
 docker compose images      # 컨테이너별로 실제 이미지/태그 확인
@@ -323,7 +443,8 @@ docker compose images      # 컨테이너별로 실제 이미지/태그 확인
 
 - **마지막에 항상 `./kirocrew.sh`를 돌린다.** `tailscale`이 재생성되면 새 네트워크
   네임스페이스가 생기고, 계속 떠 있던 `kirocrew`는 죽은 netns를 붙든다 (4절).
-  스크립트가 이를 감지해 `kirocrew`만 재시작한다.
+  스크립트가 이를 감지해 `kirocrew` 와 `native-bridge`, `oauth2-proxy` 를 함께
+  재시작한다.
 - **"깨끗하게 다시"라며 `down -v`를 쓰지 않는다.** 볼륨이 지워져 kiro-cli 로그인과
   tailnet 노드가 함께 사라진다 (5절).
 - **업데이트를 예측 가능하게 하려면 버전을 고정한다.** `:stable`, `:latest`는
@@ -347,9 +468,10 @@ docker compose images      # 컨테이너별로 실제 이미지/태그 확인
 | `라우팅 테이블이 비어 있습니다` | 죽은 netns → `./kirocrew.sh` 재부착 (4절) |
 | `kiro-cli login: dispatch failure` | 죽은 netns (4절) — `./kirocrew.sh check` 로 라우팅/외부연결 확인 |
 | tailnet FQDN 이 403 | CORS 미반영 → 3절. `up -d` 재생성 했는지 확인 |
-| 공개 FQDN 이 **502** | oauth2-proxy 죽음 → `docker compose logs oauth2-proxy`. 흔한 원인: `cookie_secret ... 44 bytes`(32글자 시크릿 쓸 것, 8절), Google client id/secret 누락, `authenticated_emails.txt` 미생성 |
+| 공개 FQDN 이 **502** | oauth2-proxy / native-bridge 가 죽었거나 macOS 호스트 KiroCrew 가 안 떠 있음 → `docker compose logs oauth2-proxy native-bridge`, `kirocrew status`. `cookie_secret ... 44 bytes`(32글자 시크릿 쓸 것, 8절), Google client id/secret 누락, `authenticated_emails.txt` 미생성도 확인 |
+| 사용자 도메인이 **502** / Cloudflare 오류 | cloudflared 또는 사용자 도메인용 프록시가 죽음 → `docker compose --profile custom-domain logs cloudflared oauth2-proxy-custom native-bridge-custom`. 터널 토큰과 Public Hostname 서비스가 `http://127.0.0.1:4183` 인지 확인 |
 | 공개 FQDN 이 **403** + "Sign In" 페이지 | **정상** — proxy 로그인 페이지. 브라우저로 열 것 (8절) |
-| Google `redirect_uri_mismatch` | Console redirect URI 가 정확히 `https://<FQDN>/oauth2/callback` 여야 함 |
+| Google `redirect_uri_mismatch` | 접속하는 도메인에 대해 Console redirect URI 가 정확히 `https://<FQDN>/oauth2/callback` 여야 함. 대체 도메인은 `https://<CUSTOM_DOMAIN_FQDN>/oauth2/callback` 도 추가 |
 | Google 로그인 후 `403 Forbidden` | 그 Gmail 이 `authenticated_emails.txt` 에 없음 |
 | tailscale `Logged out` | `./kirocrew.sh tsauth` → URL 승인 |
 | 노드 이름이 `kirocrew-1` | 동명 노드 존재 → 콘솔에서 정리 (3절) |
